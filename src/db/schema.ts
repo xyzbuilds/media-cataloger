@@ -71,6 +71,17 @@ export function initializeDatabase(dbPath: string): Database.Database {
       content_rowid='id'
     );
 
+    -- Face embeddings table
+    CREATE TABLE IF NOT EXISTS faces (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      person_name TEXT NOT NULL,
+      embedding BLOB NOT NULL,
+      source_path TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_faces_person_name ON faces(person_name);
+
     -- Triggers to keep FTS in sync
     CREATE TRIGGER IF NOT EXISTS assets_fts_insert AFTER INSERT ON assets BEGIN
       INSERT INTO assets_fts(rowid, description, tags_json, location_name)

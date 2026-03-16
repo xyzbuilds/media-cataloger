@@ -136,3 +136,79 @@ export interface SegmentOptions {
   outputDir?: string;
   onProgress?: (current: number, total: number) => void;
 }
+
+// ── Face Recognition Types ─────────────────────────────────────────────────
+
+export interface FaceEmbedding {
+  id: number;
+  personName: string;
+  embedding: Float32Array;
+  sourcePath: string;
+  createdAt: string;
+}
+
+export interface FaceEmbeddingInput {
+  personName: string;
+  embedding: Float32Array;
+  sourcePath: string;
+}
+
+export interface FaceMatch {
+  personName: string;
+  distance: number;
+  confidence: number;
+}
+
+export interface FaceDetectionResult {
+  embedding: Float32Array;
+  box: { x: number; y: number; width: number; height: number };
+}
+
+export interface BootstrapResult {
+  totalImages: number;
+  totalFaces: number;
+  people: Array<{ name: string; faceCount: number }>;
+  errors: Array<{ path: string; error: string }>;
+}
+
+export interface ClusterResult {
+  clusters: Array<{ id: number; faceCount: number; name?: string }>;
+  noise: number;
+}
+
+// ── Export Types ────────────────────────────────────────────────────────────
+
+export interface RemotionManifest {
+  version: string;
+  generatedAt: string;
+  query: string;
+  totalAssets: number;
+  assets: RemotionAssetEntry[];
+}
+
+export interface RemotionAssetEntry {
+  id: number;
+  filePath: string;
+  filename: string;
+  mediaType: 'photo' | 'video';
+  description?: string;
+  tags?: Record<string, unknown>;
+  people?: string[];
+  location?: string;
+  gps?: { latitude: number; longitude: number };
+  createdAt?: string;
+  durationSeconds?: number;
+  width?: number;
+  height?: number;
+  segments?: RemotionSegmentEntry[];
+}
+
+export interface RemotionSegmentEntry {
+  id: number;
+  startTime: number;
+  endTime: number;
+  duration: number;
+  keyframePath?: string;
+  description?: string;
+  tags?: Record<string, unknown>;
+}

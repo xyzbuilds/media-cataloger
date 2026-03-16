@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { initializeDatabase } from './schema.js';
-import type { Asset, AssetInput, SearchFilter, Segment, SegmentInput, TagResult } from '../types.js';
+import type { Asset, AssetInput, FaceEmbedding, FaceEmbeddingInput, SearchFilter, Segment, SegmentInput, TagResult } from '../types.js';
 
 export class Catalog {
   private db: Database.Database;
@@ -288,6 +288,79 @@ export class Catalog {
     return rows.map(r => this.mapAssetRow(r));
   }
 
+  // ── Faces ──────────────────────────────────────────────────────────────────
+
+  insertFaceEmbedding(input: FaceEmbeddingInput): number {
+    const result = this.db.prepare(`
+      INSERT INTO faces (person_name, embedding, source_path)
+      VALUES (?, ?, ?)
+    `).run(input.personName, Buffer.from(input.embedding.buffer), input.sourcePath);
+    return Number(result.lastInsertRowid);
+  }
+
+  insertFaceEmbeddingsBatch(inputs: FaceEmbeddingInput[]): number[] {
+    const ids: number[] = [];
+    const run = this.db.transaction((items: FaceEmbeddingInput[]) => {
+      for (const input of items) {
+        ids.push(this.insertFaceEmbedding(input));
+      }
+    });
+    run(inputs);
+    return ids;
+  }
+
+  getAllFaceEmbeddings(): FaceEmbedding[] {
+    const rows = this.db.prepare('SELECT * FROM faces ORDER BY person_name').all() as Record<string, unknown>[];
+    return rows.map(r => this.mapFaceRow(r));
+  }
+
+  getFaceEmbeddingsByPerson(personName: string): FaceEmbedding[] {
+    const rows = this.db.prepare('SELECT * FROM faces WHERE person_name = ?').all(personName) as Record<string, unknown>[];
+    return rows.map(r => this.mapFaceRow(r));
+  }
+
+  getKnownPeople(): string[] {
+    const rows = this.db.prepare('SELECT DISTINCT person_name FROM faces ORDER BY person_name').all() as { person_name: string }[];
+    return rows.map(r => r.person_name);
+  }
+
+  getFaceCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) as count FROM faces').get() as { count: number };
+    return row.count;
+  }
+
+  deleteFacesByPerson(personName: string): number {
+    const result = this.db.prepare('DELETE FROM faces WHERE person_name = ?').run(personName);
+    return result.changes;
+  }
+
+  clearAllFaces(): number {
+    const result = this.db.prepare('DELETE FROM faces').run();
+    return result.changes;
+  }
+
+  updateAssetPeople(assetId: number, people: string[]): void {
+    // Store people as JSON array in tags_json alongside existing tags
+    const asset = this.getAssetById(assetId);
+    if (!asset) return;
+
+    let tags: Record<string, unknown> = {};
+    if (asset.tagsJson) {
+      try { tags = JSON.parse(asset.tagsJson); } catch { /* ignore */ }
+    }
+    tags.people = people;
+
+    this.db.prepare('UPDATE assets SET tags_json = ? WHERE id = ?')
+      .run(JSON.stringify(tags), assetId);
+  }
+
+  getAssetsWithFaces(): Asset[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM assets WHERE tag_status = 'done' ORDER BY id"
+    ).all() as Record<string, unknown>[];
+    return rows.map(r => this.mapAssetRow(r));
+  }
+
   close(): void {
     this.db.close();
   }
@@ -317,6 +390,17 @@ export class Catalog {
       description: row.description as string | undefined,
       ingestedAt: row.ingested_at as string,
       taggedAt: row.tagged_at as string | undefined,
+    };
+  }
+
+  private mapFaceRow(row: Record<string, unknown>): FaceEmbedding {
+    const buf = row.embedding as Buffer;
+    return {
+      id: row.id as number,
+      personName: row.person_name as string,
+      embedding: new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4),
+      sourcePath: row.source_path as string,
+      createdAt: row.created_at as string,
     };
   }
 
