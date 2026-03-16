@@ -13,6 +13,9 @@ import { resolveProvider, runTagging, tagSegments } from './ai/tagger.js';
 import { segmentVideos } from './video/segmenter.js';
 import { searchByFilter, parseSearchQuery } from './search/query.js';
 import { combinedSearch } from './search/semantic.js';
+import { bootstrapFaces, recognizeFacesInAssets } from './faces/recognize.js';
+import { clusterUnknownFaces, saveClusterAsPerson } from './faces/cluster.js';
+import { generateRemotionManifest, generateJsonExport } from './export/remotion.js';
 import type { AppConfig } from './types.js';
 
 const program = new Command();
@@ -396,6 +399,315 @@ program
             console.log('');
           }
         }
+      }
+    } catch (error) {
+      console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+      process.exit(1);
+    } finally {
+      catalog.close();
+    }
+  });
+
+// ── Faces Command ──────────────────────────────────────────────────────
+
+const facesCmd = program
+  .command('faces')
+  .description('Face recognition commands');
+
+facesCmd
+  .command('bootstrap <folder>')
+  .description('Bootstrap face recognition from labeled photos (folder/personName/*.jpg)')
+  .option('--db <path>', 'Database path', './catalog.db')
+  .action(async (folder: string, opts: { db: string }) => {
+    const absFolder = resolve(folder);
+    if (!existsSync(absFolder)) {
+      console.error(chalk.red(`Error: folder not found: ${absFolder}`));
+      process.exit(1);
+    }
+
+    const catalog = new Catalog(opts.db);
+    setupSigintHandler(catalog);
+
+    const spinner = ora('Loading face detection models...').start();
+
+    try {
+      const bar = new cliProgress.SingleBar({
+        format: `  Bootstrapping │ ${chalk.cyan('{bar}')} │ {value}/{total} images │ {percentage}%`,
+        barCompleteChar: '█',
+        barIncompleteChar: '░',
+        hideCursor: true,
+      });
+
+      let barStarted = false;
+
+      const result = await bootstrapFaces(absFolder, catalog, (current, total) => {
+        if (!barStarted) {
+          spinner.stop();
+          bar.start(total, 0);
+          barStarted = true;
+        }
+        bar.update(current);
+      });
+
+      if (barStarted) bar.stop();
+      else spinner.stop();
+
+      console.log('');
+      console.log(chalk.green('  Bootstrap complete'));
+      console.log(`  Images processed: ${result.totalImages}`);
+      console.log(`  Faces extracted:  ${chalk.green(String(result.totalFaces))}`);
+      console.log(`  People:`);
+      for (const person of result.people) {
+        console.log(`    ${chalk.bold(person.name)}: ${person.faceCount} face(s)`);
+      }
+
+      if (result.errors.length > 0) {
+        console.log(`  Errors: ${chalk.red(String(result.errors.length))}`);
+        for (const err of result.errors.slice(0, 10)) {
+          console.log(chalk.red(`    ${err.path}: ${err.error}`));
+        }
+        if (result.errors.length > 10) {
+          console.log(chalk.red(`    ... and ${result.errors.length - 10} more`));
+        }
+      }
+    } catch (error) {
+      spinner.fail('Bootstrap failed');
+      console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+      process.exit(1);
+    } finally {
+      catalog.close();
+    }
+  });
+
+facesCmd
+  .command('recognize')
+  .description('Auto-tag recognized people in all cataloged assets')
+  .option('--db <path>', 'Database path', './catalog.db')
+  .option('--threshold <n>', 'Euclidean distance threshold for matching (0-1)', '0.6')
+  .action(async (opts: { db: string; threshold: string }) => {
+    const catalog = new Catalog(opts.db);
+    setupSigintHandler(catalog);
+
+    const spinner = ora('Loading face detection models...').start();
+
+    try {
+      const bar = new cliProgress.SingleBar({
+        format: `  Recognizing │ ${chalk.cyan('{bar}')} │ {value}/{total} assets │ {percentage}%`,
+        barCompleteChar: '█',
+        barIncompleteChar: '░',
+        hideCursor: true,
+      });
+
+      let barStarted = false;
+      const threshold = parseFloat(opts.threshold) || 0.6;
+
+      const result = await recognizeFacesInAssets(catalog, threshold, (current, total) => {
+        if (!barStarted) {
+          spinner.stop();
+          bar.start(total, 0);
+          barStarted = true;
+        }
+        bar.update(current);
+      });
+
+      if (barStarted) bar.stop();
+      else spinner.stop();
+
+      console.log('');
+      console.log(chalk.green('  Recognition complete'));
+      console.log(`  Assets with identified people: ${chalk.green(String(result.tagged))}`);
+      console.log(`  Total faces detected:          ${result.totalFaces}`);
+      if (result.errors > 0) {
+        console.log(`  Errors: ${chalk.red(String(result.errors))}`);
+      }
+    } catch (error) {
+      spinner.fail('Recognition failed');
+      console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+      process.exit(1);
+    } finally {
+      catalog.close();
+    }
+  });
+
+facesCmd
+  .command('cluster')
+  .description('Group unknown faces using DBSCAN clustering and prompt user to name them')
+  .option('--db <path>', 'Database path', './catalog.db')
+  .option('--threshold <n>', 'Clustering distance threshold', '0.6')
+  .option('--min-points <n>', 'Minimum faces to form a cluster', '2')
+  .action(async (opts: { db: string; threshold: string; minPoints: string }) => {
+    const catalog = new Catalog(opts.db);
+    setupSigintHandler(catalog);
+
+    const spinner = ora('Detecting and clustering faces...').start();
+
+    try {
+      const epsilon = parseFloat(opts.threshold) || 0.6;
+      const minPoints = parseInt(opts.minPoints) || 2;
+
+      const bar = new cliProgress.SingleBar({
+        format: `  Scanning │ ${chalk.cyan('{bar}')} │ {value}/{total} assets │ {percentage}%`,
+        barCompleteChar: '█',
+        barIncompleteChar: '░',
+        hideCursor: true,
+      });
+
+      let barStarted = false;
+
+      const { clusters, noise } = await clusterUnknownFaces(
+        catalog,
+        epsilon,
+        minPoints,
+        (current, total) => {
+          if (!barStarted) {
+            spinner.stop();
+            bar.start(total, 0);
+            barStarted = true;
+          }
+          bar.update(current);
+        },
+      );
+
+      if (barStarted) bar.stop();
+      else spinner.stop();
+
+      console.log('');
+      console.log(chalk.green('  Clustering complete'));
+      console.log(`  Clusters found: ${chalk.green(String(clusters.size))}`);
+      console.log(`  Noise (unclustered faces): ${noise.length}`);
+
+      if (clusters.size === 0) {
+        console.log(chalk.yellow('  No clusters found. Try adjusting --threshold or --min-points.'));
+        return;
+      }
+
+      // Interactive naming - read from stdin
+      const readline = await import('node:readline');
+      const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout,
+      });
+
+      const question = (q: string): Promise<string> =>
+        new Promise(resolve => rl.question(q, resolve));
+
+      for (const [clusterId, faces] of clusters) {
+        const samplePaths = faces.slice(0, 3).map(f => f.assetPath);
+        console.log('');
+        console.log(chalk.bold(`  Cluster ${clusterId + 1}: ${faces.length} face(s)`));
+        console.log(`  Sample files:`);
+        for (const p of samplePaths) {
+          console.log(chalk.dim(`    ${p}`));
+        }
+
+        const name = await question(`  Name for this cluster (or 'skip'): `);
+        if (name && name.toLowerCase() !== 'skip') {
+          saveClusterAsPerson(catalog, faces, name.trim());
+          console.log(chalk.green(`  Saved ${faces.length} faces as "${name.trim()}"`));
+        }
+      }
+
+      rl.close();
+    } catch (error) {
+      spinner.fail('Clustering failed');
+      console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+      process.exit(1);
+    } finally {
+      catalog.close();
+    }
+  });
+
+facesCmd
+  .command('list')
+  .description('List known people in the face database')
+  .option('--db <path>', 'Database path', './catalog.db')
+  .action((opts: { db: string }) => {
+    const catalog = new Catalog(opts.db);
+    try {
+      const people = catalog.getKnownPeople();
+      const total = catalog.getFaceCount();
+
+      if (people.length === 0) {
+        console.log(chalk.yellow('  No known faces. Run "faces bootstrap" first.'));
+        return;
+      }
+
+      console.log('');
+      console.log(chalk.bold('  Known People'));
+      console.log(`  ${'─'.repeat(40)}`);
+      for (const name of people) {
+        const count = catalog.getFaceEmbeddingsByPerson(name).length;
+        console.log(`  ${chalk.bold(name)}: ${count} embedding(s)`);
+      }
+      console.log(`  ${'─'.repeat(40)}`);
+      console.log(`  Total embeddings: ${total}`);
+      console.log('');
+    } finally {
+      catalog.close();
+    }
+  });
+
+// ── Export Command ──────────────────────────────────────────────────────
+
+program
+  .command('export')
+  .description('Export catalog assets as a structured manifest')
+  .requiredOption('--query <text>', 'Search query to select assets')
+  .option('--format <type>', 'Output format: remotion or json', 'remotion')
+  .option('--tags <list>', 'Comma-separated tags filter')
+  .option('--date <range>', 'Date filter (YYYY-MM or YYYY-MM-DD:YYYY-MM-DD)')
+  .option('--location <name>', 'Location filter')
+  .option('--type <type>', 'Media type: photo or video')
+  .option('--limit <n>', 'Max assets', '500')
+  .option('--output <path>', 'Write to file instead of stdout')
+  .option('--db <path>', 'Database path', './catalog.db')
+  .action(async (opts: {
+    query: string;
+    format: string;
+    tags?: string;
+    date?: string;
+    location?: string;
+    type?: string;
+    limit: string;
+    output?: string;
+    db: string;
+  }) => {
+    const catalog = new Catalog(opts.db);
+
+    try {
+      const filter: Record<string, unknown> = {
+        limit: parseInt(opts.limit) || 500,
+      };
+      if (opts.tags) filter.tags = opts.tags.split(',').map((t: string) => t.trim());
+      if (opts.location) filter.location = opts.location;
+      if (opts.type === 'photo' || opts.type === 'video') filter.mediaType = opts.type;
+      if (opts.date) {
+        if (opts.date.includes(':')) {
+          const [from, to] = opts.date.split(':');
+          filter.dateFrom = from;
+          filter.dateTo = to;
+        } else {
+          filter.dateFrom = opts.date;
+          filter.dateTo = opts.date + '\uffff';
+        }
+      }
+
+      let output: string;
+
+      if (opts.format === 'json') {
+        const data = generateJsonExport(catalog, opts.query, filter);
+        output = JSON.stringify(data, null, 2);
+      } else {
+        const manifest = generateRemotionManifest(catalog, opts.query, filter);
+        output = JSON.stringify(manifest, null, 2);
+      }
+
+      if (opts.output) {
+        const { writeFileSync } = await import('node:fs');
+        writeFileSync(opts.output, output, 'utf-8');
+        console.log(chalk.green(`  Manifest written to ${opts.output}`));
+      } else {
+        console.log(output);
       }
     } catch (error) {
       console.error(chalk.red(error instanceof Error ? error.message : String(error)));
